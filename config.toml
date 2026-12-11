@@ -25,6 +25,9 @@
     # by all connections and is the easiest to forward; a range can run out under load. If empty, the
     # operating system picks the ports. It must not overlap the RakNet port.
     UDPPorts = "19133"
+    # With a static UDP forward, announce its external IP:port to clients.
+    # Requires UDPPorts to be a single port, for example "203.0.113.10:22377" -> "19133".
+    UDPPublicAddress = ""
 
 [Server]
   # The name as it shows up in the server list. Minecraft colour codes may be used in this name to format the

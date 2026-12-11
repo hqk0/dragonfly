@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -161,7 +162,14 @@ func (uc UserConfig) netherNetListenerFunc(conf Config) (Listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse UDP port range: %w", err)
 	}
-	return NetherNetConfig{Address: address, Key: key, Domain: nn.Domain, UDPPorts: r}.Listener(conf)
+	var public netip.AddrPort
+	if nn.UDPPublicAddress != "" {
+		public, err = netip.ParseAddrPort(nn.UDPPublicAddress)
+		if err != nil {
+			return nil, fmt.Errorf("parse NetherNet UDPPublicAddress: %w", err)
+		}
+	}
+	return NetherNetConfig{Address: address, Key: key, Domain: nn.Domain, UDPPorts: r, UDPPublicAddress: public}.Listener(conf)
 }
 
 // ListenNetwork returns a Listener accepting connections for conf over any
@@ -202,14 +210,15 @@ type NetherNetConfig struct {
 	// set freely. If nil, a server with 5s/10s/30s read-header/read/idle timeouts is used.
 	HTTPServer *http.Server
 	// Credentials optionally supplies ICE (STUN/TURN) servers to the signaling handler.
-	// It is required for servers behind NAT or a tunnel, where the reachable game path
-	// cannot be established from host candidates alone; the HTTP endpoint only carries
-	// signaling. If nil, no STUN/TURN servers are advertised and only host candidates
-	// are gathered.
+	// It can provide a reachable game path behind NAT when there is no static UDP
+	// forward. If nil, no STUN/TURN servers are used.
 	Credentials func(ctx context.Context) (*nethernet.Credentials, error)
 	// UDPPorts is the UDP port range used for player connections. See PortRange
 	// for how single ports and zero bounds behave.
 	UDPPorts PortRange
+	// UDPPublicAddress is an optional static UDP forward to the single local
+	// port selected by UDPPorts. It is advertised alongside the LAN candidates.
+	UDPPublicAddress netip.AddrPort
 }
 
 // parsePortRange parses "port" or "min-max" as a PortRange. An empty string
@@ -276,6 +285,14 @@ func (c *closeFuncs) Close() (err error) {
 
 // Listener returns a Listener accepting NetherNet connections signaled over HTTP.
 func (nc NetherNetConfig) Listener(conf Config) (Listener, error) {
+	if public := nc.UDPPublicAddress; public.IsValid() {
+		if ip := public.Addr(); !ip.IsGlobalUnicast() || ip.Zone() != "" || ip.Is4In6() || public.Port() == 0 {
+			return nil, fmt.Errorf("invalid NetherNet UDPPublicAddress: %s", public)
+		}
+		if nc.UDPPorts.Min == 0 || nc.UDPPorts.Min != nc.UDPPorts.Max {
+			return nil, errors.New("NetherNet UDPPublicAddress requires a single nonzero UDPPorts port")
+		}
+	}
 	log := conf.Log.With("net origin", "nethernet")
 	if nc.Key == nil {
 		var err error
@@ -335,9 +352,13 @@ func (nc NetherNetConfig) Listener(conf Config) (Listener, error) {
 	})
 
 	handler := endpoint.HandlerConfig{Logger: httpLog, Credentials: nc.Credentials}.New()
+	var signaling nethernet.Signaling = handler
+	if nc.UDPPublicAddress.IsValid() {
+		signaling = forwardedNetherNetSignaling{handler, nc.UDPPublicAddress, nc.UDPPorts.Min}
+	}
 	cfg := listenerConfig(conf)
 	l, err := cfg.ListenNetwork(minecraft.NetherNet{
-		Signaling:    handler,
+		Signaling:    signaling,
 		ListenConfig: lcfg,
 	}, handler.NetworkID())
 	if err != nil {
@@ -356,6 +377,55 @@ func (nc NetherNetConfig) Listener(conf Config) (Listener, error) {
 
 	conf.Log.Info("NetherNet listener running.", "addr", tcp.Addr())
 	return listener{Listener: l, close: deferred.Close}, nil
+}
+
+type forwardedNetherNetSignaling struct {
+	*endpoint.Handler
+	public netip.AddrPort
+	local  uint16
+}
+
+func (s forwardedNetherNetSignaling) Signal(ctx context.Context, signal *nethernet.Signal) error {
+	if signal.Type == nethernet.SignalTypeAnswer {
+		answer := *signal
+		answer.Data = s.addCandidate(answer.Data)
+		signal = &answer
+	}
+	return s.Handler.Signal(ctx, signal)
+}
+
+func (s forwardedNetherNetSignaling) addCandidate(answer string) string {
+	const prefix = "a=candidate:"
+	for line := range strings.SplitSeq(answer, "\r\n") {
+		raw, ok := strings.CutPrefix(line, prefix)
+		if !ok {
+			continue
+		}
+		host, err := ice.UnmarshalCandidate(raw)
+		if err != nil || host.Type() != ice.CandidateTypeHost || !host.NetworkType().IsUDP() || host.Port() != int(s.local) {
+			continue
+		}
+		ip, err := netip.ParseAddr(host.Address())
+		if err != nil || ip.Is4() != s.public.Addr().Is4() {
+			continue
+		}
+		if netip.AddrPortFrom(ip, s.local) == s.public {
+			return answer
+		}
+		// Advertise the forward without changing the UDP socket used by ICE.
+		candidate, err := ice.NewCandidateServerReflexive(&ice.CandidateServerReflexiveConfig{
+			Network: "udp", Address: s.public.Addr().String(), Port: int(s.public.Port()),
+			Component: host.Component(), RelAddr: host.Address(), RelPort: host.Port(),
+		})
+		if err != nil {
+			return answer
+		}
+		for _, ext := range host.Extensions() {
+			_ = candidate.AddExtension(ext)
+		}
+		return strings.Replace(answer, line+"\r\n", line+"\r\n"+prefix+candidate.Marshal()+"\r\n", 1)
+	}
+	return answer
 }
 
 // logHTTPRequests logs signaling requests at debug level before passing them to next. The

@@ -249,6 +249,9 @@ type UserConfig struct {
 			// connections use. A single port is shared by all connections. If
 			// empty, the operating system picks the ports.
 			UDPPorts string
+			// UDPPublicAddress is an optional forwarded IP:port announced to
+			// clients. It requires UDPPorts to select a single nonzero port.
+			UDPPublicAddress string
 		}
 	}
 	Server struct {
